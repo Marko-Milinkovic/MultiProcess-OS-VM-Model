@@ -141,7 +141,9 @@ Dense numeric reference for Version 1 (matches [`specs.txt`](specs.txt) and `inc
 | Capacity | **Unbounded** slots (allocated on demand; in-memory vector of page buffers) |
 | Accounting | **1** disk **read** per page loaded from swap; **1** disk **write** per dirty eviction written out |
 
-### Statistics (what the run reports)
+**Techniques and policies** reflected in code: **demand paging** (no preload on ALLOC), **write-back** style dirty handling via swap on eviction, **TLB coherency** with evictions (invalidate victim mappings), **byte-granular** accesses, and **deterministic** multi-process interleaving.
+
+## Statistics (what the run reports)
 
 Counters include at least: **total** accesses / **reads** / **writes**; **TLB** lookups / hits / misses / hit rate; **page faults**; pages from **zero-fill** vs **swap**; **evictions** (dirty vs clean); **disk** reads / writes; optional **per-PID** fault counts.
 
