@@ -1,0 +1,474 @@
+Virtual Memory Simulator — Version 1 Specification
+==================================================
+
+Document status: authoritative description of Version 1 behavior, parameters,
+and module boundaries for this repository’s educational OS memory model.
+
+----------------------------------------------------------------------
+1. Purpose
+----------------------------------------------------------------------
+
+Version 1 models a simplified operating-system memory subsystem for eight
+logical processes. Each process has a private virtual address space, a private
+linear page table, and issues memory operations through an MMU that performs
+virtual-to-physical translation using a PID-tagged TLB and per-process page
+tables.
+
+The configuration deliberately limits physical RAM relative to aggregate
+virtual footprint so demand paging, swap-backed eviction, and replacement occur
+routinely during simulation.
+
+----------------------------------------------------------------------
+2. Modeled facilities
+----------------------------------------------------------------------
+
+The implementation shall include representations of:
+
+  • Multiple processes with isolated virtual address spaces
+  • Fixed-size paged virtual memory
+  • Fixed-size paged physical memory
+  • Per-process linear page tables
+  • A TLB with PID-tagged entries
+  • An MMU for address translation
+  • Demand paging
+  • A swap (disk) subsystem
+  • Page faults and OS pager handling
+  • Page replacement using the Clock algorithm
+  • Round-robin execution of per-process memory operations
+  • Runtime statistics (and optional verbose logging)
+
+Build system: CMake. Language: C++17 or C++20, with clear modular boundaries.
+
+----------------------------------------------------------------------
+3. Version 1 scope
+----------------------------------------------------------------------
+
+3.1 In scope
+
+  • Eight processes
+  • One virtual address space per process
+  • Linear page table per process
+  • Demand paging
+  • TLB and MMU
+  • Fixed-size physical memory
+  • Swap (simulated)
+  • Clock page replacement
+  • Round-robin process execution
+  • Scripted memory workloads
+  • Byte-level read and write operations
+  • Statistics and logging
+
+3.2 Out of scope for Version 1
+
+  • Multilevel page tables
+  • Copy-on-write
+  • Shared memory between processes
+  • Enforcement of permissions / protection bits (beyond basic validity)
+  • Segmentation
+  • Real threads or preemption
+  • General heap allocator (malloc/free) inside processes
+  • Memory compaction
+  • Real filesystem-backed swap
+  • Concurrent execution of processes
+
+----------------------------------------------------------------------
+4. Fixed system parameters
+----------------------------------------------------------------------
+
+These values are normative for Version 1.
+
+4.1 Processes
+
+  • Number of processes: 8
+  • Process IDs: 0 through 7
+
+4.2 Virtual memory
+
+  • Virtual address width: 16 bits
+  • Page size: 256 bytes
+  • Offset field width: 8 bits
+  • Virtual page number (VPN) field width: 8 bits
+  • Virtual pages per process: 256
+  • Virtual address space per process: 64 KiB
+
+Virtual address layout:
+
+  VA = [ VPN (8 bits) | OFFSET (8 bits) ]
+
+Decomposition for uint16_t va:
+
+  vpn   = (va >> 8) & 0xFF
+  offset = va & 0xFF
+
+4.3 Physical memory
+
+  • Number of physical frames: 16
+  • Frame size: 256 bytes
+  • Total physical memory: 4096 bytes (4 KiB)
+  • Physical frame number (PFN) field width: 4 bits
+  • Physical address width: 12 bits
+
+Physical address layout:
+
+  PA = [ PFN (4 bits) | OFFSET (8 bits) ]
+
+Construction:
+
+  pa = (pfn << 8) | offset
+
+4.4 TLB
+
+  • Capacity: 8 entries
+  • Organization: fully associative
+  • Tag: (pid, vpn)
+  • Replacement: LRU
+  • Entries shall be individually invalidatable
+
+4.5 Page replacement
+
+  • Algorithm: Clock, operating over physical frames
+  • Referenced-bit semantics as described under the Pager and invariants
+
+4.6 Swap
+
+  • Simulated backing store (e.g. in-memory page buffers; not a real disk file)
+  • Swap slot size equals page size (256 bytes)
+
+----------------------------------------------------------------------
+5. Memory model
+----------------------------------------------------------------------
+
+5.1 Virtual memory
+
+Each process has an independent 64 KiB virtual address space. Virtual pages may
+be reserved by allocation: they become valid parts of the address space but are
+not loaded into RAM until first access (demand paging).
+
+5.2 Physical memory
+
+Physical memory consists of 16 frames of 256 bytes. Each frame holds at most one
+virtual page from one process. Each frame maintains metadata including: free
+status, owning PID, resident VPN, referenced bit, dirty bit.
+
+5.3 Swap
+
+Pages not present in RAM may reside in swap. On eviction of a dirty page, frame
+contents are written to a swap slot and the owning PTE records that slot. On
+fault for a page that exists only in swap, the page is read back into a frame.
+Pages with no prior swap backing on first load are zero-filled.
+
+----------------------------------------------------------------------
+6. Software components
+----------------------------------------------------------------------
+
+6.1 Process
+
+Represents a simulated process. It stores PID, owns a page table, tracks
+allocated virtual regions, and exposes an ordered list of operations to run.
+It does not manipulate physical memory directly; it issues allocate, read, and
+write at virtual addresses. Allocated regions support bounds checking.
+
+Typical fields: pid, page_table, allocated_regions, operation_queue.
+
+6.2 Page table and PageTableEntry
+
+Each process has a linear page table with 256 entries (one per VPN). Each entry
+shall represent at least:
+
+  • Whether the page is allocated
+  • Whether it is present in RAM
+  • Whether valid data exists in swap
+  • Frame number when present
+  • Dirty and referenced flags
+  • Swap slot identifier when applicable
+
+Conceptual fields:
+
+  allocated, present, frame_number (optional), dirty, referenced,
+  in_swap, swap_slot (optional)
+
+Semantic summary:
+
+  • allocated = false  → not part of any valid reservation
+  • allocated = true, present = false, in_swap = false → reserved, never loaded
+  • allocated = true, present = true → resident in a frame
+  • allocated = true, present = false, in_swap = true → only in swap
+
+The page table shall support lookup by VPN, updates during load/evict,
+dirty/referenced updates, and invalidation on eviction.
+
+6.3 TLB
+
+Fully associative, 8 entries. Each entry: valid bit, pid, vpn, pfn, and
+last-used information for LRU.
+
+Lookup key: (pid, vpn). On hit, return PFN. On miss, the MMU consults the page
+table; on successful translation, insert or update the TLB. When a page leaves
+RAM, invalidate the matching TLB entry. PID tagging avoids a global TLB flush
+on context switch.
+
+Required TLB statistics: total lookups, hits, misses, hit rate.
+
+6.4 PhysicalMemory
+
+Backing store for RAM: byte array of 4096 bytes, per-frame metadata (e.g. free,
+pid, vpn, dirty, referenced). Shall support read/write by physical address,
+whole-page copy in and out, and metadata updates.
+
+6.5 SwapManager
+
+Allocates swap slots, stores and retrieves full page images. Statistics: disk
+reads (page loaded from swap into RAM), disk writes (dirty victim written to
+swap).
+
+6.6 ClockReplacer (replacement policy)
+
+Implements Clock over the 16 frames. Maintains a circular hand; when selecting a
+victim, if referenced then clear referenced and advance; if not referenced,
+select that frame. Only non-free, resident frames are candidates. Referenced
+bits shall reflect actual accesses (see invariants).
+
+6.7 Pager (OS page fault handler)
+
+Handles faults: allocates free frames when available; otherwise runs Clock,
+evicts victim, writes dirty victims to swap, loads the faulting page from swap or
+as zero-fill, updates PTEs and frame metadata, invalidates stale TLB entries.
+
+Case A — fault and a free frame exists:
+  Choose a free frame. If demanded page is in swap, load from swap; else
+  zero-fill. Update PTE (present, frame, referenced; dirty false after load
+  until a write occurs). Update frame metadata. Return PFN to MMU.
+
+Case B — fault and no free frame:
+  Clock selects victim (victim_pid, victim_vpn). If victim dirty: reuse or
+  allocate swap slot, write page to swap, update victim PTE (not present, swap
+  info), invalidate TLB (victim_pid, victim_vpn). Load faulting page into that
+  frame from swap or zero. Update new owner PTE and frame metadata. Return PFN.
+
+6.8 MMU
+
+Translates (pid, va, access type). Procedure: extract VPN and offset; reject if
+VPN not in an allocated region; TLB lookup; on hit, set referenced, set dirty
+on write, form PA; on miss, walk page table; if present, fill TLB and continue;
+if not present, invoke Pager, then install TLB entry and complete access.
+
+Public operations shall include at least:
+  translate(pid, va, access_type)
+  read_byte(pid, va)
+  write_byte(pid, va, value)
+
+6.9 Simulator
+
+Constructs processes and memory subsystem, loads or generates workloads,
+schedules operations round-robin (one operation per process per cycle, PIDs
+0..7, repeat until all queues empty), drives MMU accesses, aggregates statistics,
+and prints a final report. This scheduling model is deterministic interleaving,
+not a real CPU scheduler.
+
+----------------------------------------------------------------------
+7. Addressing and validity
+----------------------------------------------------------------------
+
+Virtual decomposition and physical construction are as in §4.
+
+A process may access only virtual pages covered by an allocated region. Access
+outside allocated regions is an invalid memory access: do not translate, do not
+fault-in a page. Invalid accesses shall be handled without corrupting memory
+state.
+
+----------------------------------------------------------------------
+8. Allocation model
+----------------------------------------------------------------------
+
+Version 1 uses explicit region allocation (not a general malloc). A region is
+defined by base virtual address and size in bytes. On allocation, every covered
+VPN is marked allocated in the page table; pages are not preloaded.
+
+Example: base 0x1000, size 600 bytes covers VPNs 0x10, 0x11, 0x12.
+
+The implementation shall determine whether a VA falls within any allocated
+region.
+
+----------------------------------------------------------------------
+9. Workload operations
+----------------------------------------------------------------------
+
+Three operation types:
+
+9.1 ALLOC — base VA, size in bytes
+  Mark covered pages allocated; record region; no RAM/swap change.
+
+9.2 READ — virtual address
+  Translate via MMU (faulting as needed); return byte from physical memory.
+
+9.3 WRITE — virtual address, byte value
+  Translate via MMU; write byte; mark page/frame dirty.
+
+Byte-level accesses are sufficient for Version 1.
+
+----------------------------------------------------------------------
+10. Workload input format
+----------------------------------------------------------------------
+
+Workloads may be provided as a simple line-oriented trace, structured data
+(e.g. JSON), or equivalent; the parser should remain straightforward.
+
+Example text lines:
+
+  PID 0 ALLOC 0x1000 600
+  PID 0 WRITE 0x1000 42
+  PID 0 READ 0x1000
+
+Traces should be rich enough to exercise page faults, replacement, locality, and
+interleaving. If no external trace is supplied, a built-in demo workload shall
+be available.
+
+----------------------------------------------------------------------
+11. Required statistics
+----------------------------------------------------------------------
+
+At minimum, report:
+
+  Translation: total accesses, reads, writes
+  TLB: lookups, hits, misses, hit rate
+  Paging: page faults; pages loaded zero-fill; pages loaded from swap;
+           evictions; dirty vs clean evictions
+  Disk: reads, writes (as defined in §6.5)
+  Frames: average utilization if practical; final frame table snapshot
+  Optional: per-process page fault counts
+
+----------------------------------------------------------------------
+12. Verbose logging
+----------------------------------------------------------------------
+
+An optional verbose mode shall log, per memory access, items including: PID,
+operation type, VA, VPN and offset, TLB hit/miss, page hit vs fault, victim frame
+and swap activity on eviction, final PA, and value read or written. Example style:
+
+  [PID 3] WRITE VA=0x2A7F
+    VPN=0x2A OFFSET=0x7F
+    TLB MISS
+    PAGE FAULT
+    Evict frame 9 containing PID 1 VPN 0x10
+    Victim dirty -> write to swap slot 5
+    Load demanded page into frame 9 (zero-fill)
+    Insert TLB entry (PID 3, VPN 0x2A -> PFN 9)
+    PA=0x97F
+    WRITE value=123
+
+----------------------------------------------------------------------
+13. Suggested source layout
+----------------------------------------------------------------------
+
+A conventional layout is:
+
+  CMakeLists.txt
+  README.md
+  configs/          (optional defaults)
+  traces/           (optional trace files)
+  include/          headers: types, process, page_table, tlb, physical_memory,
+                    swap_manager, replacement / clock, pager, mmu, simulator, stats
+  src/              corresponding .cpp and main.cpp
+  tests/            (optional)
+
+Actual file names may follow the existing codebase; headers and sources should
+stay paired and consistent.
+
+----------------------------------------------------------------------
+14. Core types
+----------------------------------------------------------------------
+
+Prefer fixed-width integers where sizes are architectural:
+
+  using PID  = uint8_t;
+  using VPN  = uint8_t;
+  using PFN  = uint8_t;
+  using VA   = uint16_t;
+  using PA   = uint16_t;
+  using Byte = uint8_t;
+
+Use enums or equivalent for access type (READ, WRITE) and operation type
+(ALLOC, READ, WRITE).
+
+----------------------------------------------------------------------
+15. Correctness invariants
+----------------------------------------------------------------------
+
+  I1. A TLB entry is meaningful only for its (pid, vpn) pair.
+
+  I2. On frame eviction, the victim’s PTE is updated immediately.
+
+  I3. On frame eviction, the corresponding TLB entry is invalidated.
+
+  I4. A dirty victim shall be written to swap before the frame is reused.
+
+  I5. A clean victim that was never modified does not require a disk write.
+
+  I6. First touch of a page with no swap backing yields a zero-filled frame.
+
+  I7. Only allocated virtual pages may be read or written.
+
+  I8. Replacement chooses victims among frames, not abstract PTE rows alone.
+
+  I9. Referenced bits reflect successful accesses so Clock behaves correctly.
+
+  I10. Page contents shall survive swap-out and swap-in unchanged (e.g. write,
+       evict, reload → same byte values).
+
+----------------------------------------------------------------------
+16. Recommended implementation sequence
+----------------------------------------------------------------------
+
+  Phase 1 — Core types, constants, VPN/offset helpers
+  Phase 2 — PageTableEntry, PageTable, Process, region tracking
+  Phase 3 — PhysicalMemory, frame metadata, page copy helpers
+  Phase 4 — SwapManager
+  Phase 5 — TLB with LRU
+  Phase 6 — ClockReplacer
+  Phase 7 — Pager
+  Phase 8 — MMU
+  Phase 9 — Simulator, trace or built-in workload, round-robin driver
+  Phase 10 — Verbose logging, statistics reporting, README updates
+
+----------------------------------------------------------------------
+17. Acceptance criteria
+----------------------------------------------------------------------
+
+Version 1 is complete when all of the following hold:
+
+  • Eight processes with independent page tables coexist in one run
+  • Allocation reserves pages without loading them
+  • First touch on a reserved page can fault and be satisfied correctly
+  • MMU produces consistent VA→PA translations
+  • TLB hits and misses behave correctly relative to the page table
+  • Limited RAM forces replacement; Clock selects valid victims
+  • Dirty evictions persist to swap; swapped pages reload correctly
+  • Data written before eviction is visible after reload
+  • Final statistics are printed; verbose mode explains translation and paging
+
+----------------------------------------------------------------------
+18. Documentation
+----------------------------------------------------------------------
+
+The project README should describe architecture, address formats, page table and
+TLB design, paging and Clock flows, a short translation example and fault
+example, build and run instructions, sample output, and plausible future
+extensions.
+
+----------------------------------------------------------------------
+19. Coding conventions
+----------------------------------------------------------------------
+
+  • Modern C++17 or C++20; clear single-responsibility classes
+  • Minimal global state; RAII where it simplifies ownership
+  • const-correct interfaces; small helpers; readable logs
+  • Deterministic, reproducible runs
+  • Avoid unnecessary template complexity
+
+Correctness and maintainability take precedence over micro-optimization.
+Version 1 should remain easy to extend (e.g. alternative replacers) without
+rewriting core interfaces.
+
+----------------------------------------------------------------------
+End of Version 1 specification
+----------------------------------------------------------------------
